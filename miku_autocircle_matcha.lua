@@ -13,7 +13,7 @@
   and logs what it sees so problems show in the console.
 ]]
 
-local VERSION   = "v7"
+local VERSION   = "v8"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -31,7 +31,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v7.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v8.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -156,6 +156,8 @@ local function endGapFor(kf)
     return DEFAULT_END_GAP
 end
 
+local ringPropsLogged = false
+
 -- log a MISS once per failed circle (the game sets its label to ":(")
 local resultLogged = {}
 local misses = 0
@@ -189,8 +191,22 @@ local function step(kf)
                     elseif txt == ":(" then
                         noteResult(px, py, "MISS")
                     end
-                else
-                    table.insert(rings, { x = px, y = py })
+                elseif not (px < 5 and py < 5) then
+                    -- Old rings linger ~1.5s after being judged: a hit fades them
+                    -- (ImageTransparency -> 1), a miss turns them red. Skip those,
+                    -- or a new note at the same spot gets paired with the old ring.
+                    local tr = get(img, "ImageTransparency")
+                    local col = get(img, "ImageColor3")
+                    local cr = col and get(col, "R")
+                    local cg = col and get(col, "G")
+                    local fading = type(tr) == "number" and tr > 0.05
+                    local red = type(cr) == "number" and type(cg) == "number" and cr > 0.9 and cg < 0.3
+                    if not fading and not red then
+                        table.insert(rings, { x = px, y = py })
+                    elseif DEBUG and not ringPropsLogged then
+                        ringPropsLogged = true
+                        log("skipping old ring: transparency", tr, "color", cr, cg)
+                    end
                 end
             end
         end
@@ -203,24 +219,40 @@ local function step(kf)
         local key = string.format("%d|%d|%s", math.floor(c.x + 0.5), math.floor(c.y + 0.5), c.text)
         alive[key] = true
 
-        -- this circle's ring: up-left of the circle, nearest one
-        local gap
+        -- candidate rings for this circle: centered on it (corner up-left, dx≈dy)
+        local gaps = {}
         for _, r in ipairs(rings) do
             local dx, dy = c.x - r.x, c.y - r.y
             if dx > -3 and dy > -3 and math.abs(dx - dy) < 15 then
-                local g = math.max(dx, dy)
-                if not gap or g < gap then gap = g end
+                table.insert(gaps, math.max(dx, dy))
             end
+        end
+        local maxGap
+        for _, g in ipairs(gaps) do
+            if not maxGap or g > maxGap then maxGap = g end
         end
 
         local info = tracked[key]
 
-        -- The game reuses the same few spots. If the ring at this spot is big
+        -- The game reuses the same few spots. If a ring at this spot is big
         -- again, it's a NEW note at the same position: start tracking fresh.
-        if info and gap and gap > info.gap + 15 then
-            log("respawn at", key, "gap", gap, "(was", info.gap, ")")
+        if info and maxGap and maxGap > info.gap + 15 then
+            log("respawn at", key, "gap", maxGap, "(was", info.gap, ")")
             tracked[key] = nil
             info = nil
+        end
+
+        -- pick the ring: new note -> the biggest ring (old ones are already small);
+        -- known note -> the ring whose gap is closest to the last one we saw
+        local gap
+        if not info then
+            gap = maxGap
+        else
+            local bestD
+            for _, g in ipairs(gaps) do
+                local d = math.abs(g - info.gap)
+                if not bestD or d < bestD then gap, bestD = g, d end
+            end
         end
 
         if not info and gap then
