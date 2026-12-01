@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v14"
+local VERSION   = "v15"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -36,7 +36,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v14.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v15.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -184,9 +184,17 @@ end
 -- size, so the biggest ring gap seen in this frame is the start gap; the end
 -- gap is ~10% of it (both minigames tween the ring from 0.5 to 0.32 around a
 -- 0.3 circle). Used when the templates don't give a gap (e.g. MikuFrame).
+-- v15: Matcha sometimes reads the templates as 0,0. Remember the last good
+-- template reading per frame name and fall back to it.
+local goodTemplateGap = {}
 local function endGapFor(kf)
     local g = templateEndGap(kf)
-    if g then return g end
+    if g then
+        goodTemplateGap[S.name] = g
+        return g
+    end
+    if goodTemplateGap[S.name] then return goodTemplateGap[S.name] end
+    for _, v in pairs(goodTemplateGap) do return v end -- other frame: same ring geometry
     if S.maxGap and S.maxGap > 20 then return S.maxGap * END_RATIO end
     return DEFAULT_END_GAP
 end
@@ -468,7 +476,9 @@ local function step(kf)
         if bestK then
             -- calibration for frames without usable templates: the biggest
             -- gap seen is a ring at its starting size
-            if bestG > (S.maxGap or 0) and bestG < 600 then
+            -- real start gaps are ~80px at 1080p; 452px in the v14 log was a
+            -- pairing glitch, so only accept plausible values
+            if bestG > (S.maxGap or 0) and bestG < 160 then
                 if not S.maxGap or bestG > S.maxGap * 1.05 then
                     log("calibrate", S.name, "start gap", bestG, "-> endGap", bestG * END_RATIO)
                 end
