@@ -13,7 +13,7 @@
   and logs what it sees so problems show in the console.
 ]]
 
-local VERSION   = "v9"
+local VERSION   = "v9.1"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -31,7 +31,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v9.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v9_trace.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -41,7 +41,7 @@ local function log(...)
     for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
     local line = table.concat(parts, " ")
     print("[MikuAC] " .. line)
-    if #logLines < 400 then
+    if #logLines < 6000 then
         table.insert(logLines, line)
         logDirty = true
     end
@@ -175,7 +175,37 @@ function noteResult(px, py, what)
     log(what, "at", math.floor(px), math.floor(py))
 end
 
+-- Trace: every ~40ms, record every Img Matcha can see (position, label,
+-- transparency) so we can see exactly what happens at a spot that misses.
+local lastTrace = 0
+local function trace(kf)
+    local t = clock()
+    if t - lastTrace < 0.04 then return end
+    lastTrace = t
+    local parts = {}
+    for _, img in ipairs(children(kf)) do
+        if get(img, "Name") == "Img" then
+            local lbl = child(img, "TextLabel")
+            local px, py = xy(get(img, "AbsolutePosition"))
+            local tr = get(img, "ImageTransparency")
+            local vis = get(img, "Visible")
+            if lbl then
+                table.insert(parts, string.format("C(%s,%s,'%s',tr=%s,v=%s)",
+                    tostring(px and math.floor(px)), tostring(py and math.floor(py)),
+                    tostring(get(lbl, "Text")), tostring(tr), tostring(vis)))
+            else
+                table.insert(parts, string.format("R(%s,%s,tr=%s,v=%s)",
+                    tostring(px and math.floor(px)), tostring(py and math.floor(py)), tostring(tr), tostring(vis)))
+            end
+        end
+    end
+    if #parts > 0 then
+        log(string.format("%.3f", t), "T", table.concat(parts, " "))
+    end
+end
+
 local function step(kf)
+    trace(kf)
     local circles, rings = {}, {}
     local endGap = endGapFor(kf)
 
