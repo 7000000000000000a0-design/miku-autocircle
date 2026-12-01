@@ -17,7 +17,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v11"
+local VERSION   = "v12"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -35,7 +35,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v11.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v12.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -175,9 +175,12 @@ end
 
 local ringPropsLogged = false
 
--- press when the ring is this far (as a fraction of the template gap, ~3px of
--- ~83px = ~0.01s at the game's ring speed) from its end position
-local FIRE_EXTRA_RATIO = 3 / 82.92
+-- press when the ring is this far from its end position, as a fraction of the
+-- template gap. Rings move ~300px/s on a 1080p screen (~3.6 template gaps/s),
+-- so 9px of ~83px = ~0.03s before the end. The game accepts up to 0.06s
+-- early, and Matcha's reads lag the game a little, so this lands safely even
+-- when a frame is slow (v11 frames were up to ~65ms apart).
+local FIRE_EXTRA_RATIO = 9 / 82.92
 local pressedInZone = {}  -- [spotKey] = presses for rings still in the finishing zone
 
 -- log a MISS once per failed circle (the game sets its label to ":(")
@@ -254,7 +257,7 @@ end
   The trace logs each route's count so the next log shows which one is fresh.
 ]]
 local routeCounts = { kf = 0, dot = 0, hud = 0 }
-local hudTick = 0
+local hudKfIndex = nil
 
 local function kfByDot()
     local ok, k = pcall(function()
@@ -274,25 +277,45 @@ local function readKeysFrame(kf)
         if #d > #best then best = d end
     end
 
-    -- HUD descendants are expensive, so only every 3rd frame
-    hudTick = hudTick + 1
-    if hudTick % 3 == 0 then
-        local t0 = clock()
-        local hud = get(kf, "Parent")
-        local ok, desc = pcall(function() return hud:GetDescendants() end)
-        if ok and type(desc) == "table" then
-            -- only objects whose parent is KeysFrame (cheap name check first)
-            local filtered = {}
-            for _, o in ipairs(desc) do
-                local p = get(o, "Parent")
-                if p and get(p, "Name") == "KeysFrame" then filtered[#filtered + 1] = o end
+    -- HUD:GetDescendants() is the route that stays fresh (v11 log), but
+    -- checking every descendant's Parent cost ~50ms. Descendants come in
+    -- tree order, so KeysFrame's children sit right after KeysFrame itself:
+    -- remember where KeysFrame is and only read that short slice.
+    local t0 = clock()
+    local hud = get(kf, "Parent")
+    local ok, desc = pcall(function() return hud:GetDescendants() end)
+    local t1 = clock()
+    if ok and type(desc) == "table" then
+        if not (hudKfIndex and desc[hudKfIndex] and get(desc[hudKfIndex], "Name") == "KeysFrame") then
+            hudKfIndex = nil
+            for i, o in ipairs(desc) do
+                if get(o, "Name") == "KeysFrame" then hudKfIndex = i; break end
             end
-            local h = readObjects(filtered, false)
+        end
+        if hudKfIndex then
+            local slice = {}
+            local i = hudKfIndex + 1
+            while desc[i] do
+                local p = get(desc[i], "Parent")
+                local pn = p and get(p, "Name")
+                if pn == "KeysFrame" then
+                    slice[#slice + 1] = desc[i]
+                elseif pn == nil then
+                    -- unreadable: skip it but keep going
+                else
+                    -- a descendant of a circle (its TextLabel) keeps us inside
+                    -- KeysFrame's subtree; anything else means we've left it
+                    local gp = get(p, "Parent")
+                    if not (gp and get(gp, "Name") == "KeysFrame") then break end
+                end
+                i = i + 1
+            end
+            local h = readObjects(slice, false)
             routeCounts.hud = #h
             if #h > #best then best = h end
         end
-        routeCounts.hudMs = math.floor((clock() - t0) * 1000)
     end
+    routeCounts.hudMs = math.floor((t1 - t0) * 1000) .. "+" .. math.floor((clock() - t1) * 1000)
 
     return best, routeCounts.kf, routeCounts.dot
 end
