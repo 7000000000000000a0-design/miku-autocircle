@@ -115,14 +115,18 @@ end
 -------------------------------------------------------------------------------
 -- Ring tracking
 -------------------------------------------------------------------------------
-local tracked = {}   -- [ring] = { size, t, rate, still, done }
+--[[
+  Matcha reads AbsoluteSize as 0, and returns a fresh object every read,
+  so we can't track instances or sizes. What does work is AbsolutePosition.
 
-local function centerOf(gui)
-    local px, py = xy(get(gui, "AbsolutePosition"))
-    local sx, sy = xy(get(gui, "AbsoluteSize"))
-    if not px or not sx then return nil end
-    return px + sx / 2, py + sy / 2, sx
-end
+  Ring and circle share the same center, so as the ring shrinks its top-left
+  corner slides toward the circle's top-left corner. "gap" = how far the
+  ring's corner still is from the circle's corner. It shrinks linearly and
+  hits ~0 when the ring reaches the circle -> that's when we press.
+
+  State is keyed by the circle's screen position + label (stable per note).
+]]
+local tracked = {}   -- [key] = { gap, t, rate, changed, done }
 
 local function step(kf)
     local circles, rings = {}, {}
@@ -130,12 +134,17 @@ local function step(kf)
     for _, img in ipairs(children(kf)) do
         if get(img, "Name") == "Img" then
             local lbl = child(img, "TextLabel")
-            local txt = lbl and get(lbl, "Text") or ""
-            if type(txt) == "string" and txt ~= "" and txt ~= ":(" then
-                local cx, cy = centerOf(img)
-                if cx then table.insert(circles, { gui = img, x = cx, y = cy, text = txt }) end
-            elseif txt ~= ":(" then
-                table.insert(rings, img)
+            local txt = lbl and get(lbl, "Text")
+            local px, py = xy(get(img, "AbsolutePosition"))
+            if px then
+                if lbl then
+                    -- circle (has a TextLabel); skip finished ones ("" or ":(")
+                    if type(txt) == "string" and txt ~= "" and txt ~= ":(" then
+                        table.insert(circles, { x = px, y = py, text = txt })
+                    end
+                else
+                    table.insert(rings, { x = px, y = py })
+                end
             end
         end
     end
@@ -143,64 +152,56 @@ local function step(kf)
     local t = clock()
     local alive = {}
 
-    for _, ring in ipairs(rings) do
-        alive[ring] = true
-        local rx, ry, size = centerOf(ring)
-        local info = tracked[ring]
+    for _, c in ipairs(circles) do
+        local key = string.format("%d|%d|%s", math.floor(c.x + 0.5), math.floor(c.y + 0.5), c.text)
+        alive[key] = true
 
-        if rx and not (info and info.done) then
-            if not info then
-                info = { size = size, t = t, rate = nil, changed = t, done = false }
-                tracked[ring] = info
-                log("new ring size", size)
-            else
-                local ds = info.size - size
-                if ds > 0.01 then
-                    local dt = t - info.t
-                    if dt > 0 then
-                        local r = ds / dt
-                        info.rate = info.rate and (info.rate * 0.5 + r * 0.5) or r
-                    end
-                    info.size, info.t, info.changed = size, t, t
-                end
+        -- this circle's ring: up-left of the circle, nearest one
+        local gap
+        for _, r in ipairs(rings) do
+            local dx, dy = c.x - r.x, c.y - r.y
+            if dx > -3 and dy > -3 and math.abs(dx - dy) < 15 then
+                local g = math.max(dx, dy)
+                if not gap or g < gap then gap = g end
             end
-            -- was shrinking, and hasn't changed for 50ms -> ring finished
+        end
+
+        local info = tracked[key]
+        if not info then
+            info = { gap = gap, t = t, rate = nil, changed = t, done = false }
+            tracked[key] = info
+            log("new circle", c.text, "at", key, "gap", gap)
+        end
+
+        if gap and not info.done then
+            if info.gap and info.gap - gap > 0.05 then
+                local dt = t - info.t
+                if dt > 0 then
+                    local r = (info.gap - gap) / dt
+                    info.rate = info.rate and (info.rate * 0.5 + r * 0.5) or r
+                end
+                info.t, info.changed = t, t
+            end
+            info.gap = gap
+
+            local timeLeft = (info.rate and info.rate > 0) and (gap / info.rate) or nil
             local stopped = info.rate ~= nil and (t - info.changed) >= 0.05
 
-            -- nearest circle = the one this ring belongs to
-            local best, bestD
-            for _, c in ipairs(circles) do
-                local d = (c.x - rx) ^ 2 + (c.y - ry) ^ 2
-                if not bestD or d < bestD then best, bestD = c, d end
-            end
-
-            if best then
-                local circleSize = select(3, centerOf(best.gui)) or size
-                -- ring ends roughly at (or slightly above) circle size
-                local remaining = size - circleSize
-                local timeLeft = (info.rate and info.rate > 0) and (remaining / info.rate) or nil
-
-                local fire = stopped
-                    or (timeLeft and timeLeft <= LEAD_TIME)
-                    or remaining <= 0
-
-                if fire then
-                    local vk = labelToVK(best.text)
-                    log("fire", best.text, "ring", size, "circle", circleSize, "timeLeft", timeLeft)
-                    if vk then
-                        info.done = true
-                        spawn_(tap, vk)
-                    else
-                        log("unknown key label:", best.text)
-                        info.done = true
-                    end
+            if gap <= 1 or stopped or (timeLeft and timeLeft <= LEAD_TIME) then
+                info.done = true
+                local vk = labelToVK(c.text)
+                log("fire", c.text, "gap", gap, "rate", info.rate, "timeLeft", timeLeft, "stopped", stopped)
+                if vk then
+                    tap(vk) -- direct call: task.spawn didn't run in Matcha
+                else
+                    log("unknown key label:", c.text)
                 end
             end
         end
     end
 
-    for ring in pairs(tracked) do
-        if not alive[ring] then tracked[ring] = nil end
+    for key in pairs(tracked) do
+        if not alive[key] then tracked[key] = nil end
     end
 end
 
