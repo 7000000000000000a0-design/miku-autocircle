@@ -13,7 +13,7 @@
   and logs what it sees so problems show in the console.
 ]]
 
-local LEAD_TIME = 0.03  -- press this long before the ring finishes (game allows 0.06)
+local LEAD_TIME = 0.04  -- press this long before the ring finishes (game allows 0.06; Roblox adds ~1 frame)
 local HOLD_TIME = 0.03  -- how long the key is held down
 local DEBUG     = true  -- print what the script sees to the console
 
@@ -126,10 +126,41 @@ end
 
   State is keyed by the circle's screen position + label (stable per note).
 ]]
-local tracked = {}   -- [key] = { gap, t, rate, changed, done }
+local tracked = {}   -- [key] = { startGap, startT, gap, t, changed, done }
+
+-- From the log: rings start ~81px from the circle corner and STOP at ~8.3px
+-- (the ring ends slightly bigger than the circle). That end gap is ~10% of the
+-- template gap (Circle vs Ring templates in KeysFrame), so we scale it per
+-- screen resolution instead of hardcoding pixels.
+local END_RATIO = 8.29 / 82.92
+local DEFAULT_END_GAP = 8.29
+
+local function endGapFor(kf)
+    local c = child(kf, "Circle")
+    local r = child(kf, "Ring")
+    local cx = c and xy(get(c, "AbsolutePosition"))
+    local rx = r and xy(get(r, "AbsolutePosition"))
+    if cx and rx and cx - rx > 10 then
+        return (cx - rx) * END_RATIO
+    end
+    return DEFAULT_END_GAP
+end
+
+-- log a MISS once per failed circle (the game sets its label to ":(")
+local resultLogged = {}
+local misses = 0
+function noteResult(px, py, what)
+    local k = string.format("%d|%d", math.floor(px / 20), math.floor(py / 20))
+    local now_ = clock()
+    if resultLogged[k] and now_ - resultLogged[k] < 1.5 then return end
+    resultLogged[k] = now_
+    misses = misses + 1
+    log(what, "at", math.floor(px), math.floor(py))
+end
 
 local function step(kf)
     local circles, rings = {}, {}
+    local endGap = endGapFor(kf)
 
     for _, img in ipairs(children(kf)) do
         if get(img, "Name") == "Img" then
@@ -138,9 +169,12 @@ local function step(kf)
             local px, py = xy(get(img, "AbsolutePosition"))
             if px then
                 if lbl then
-                    -- circle (has a TextLabel); skip finished ones ("" or ":(")
-                    if type(txt) == "string" and txt ~= "" and txt ~= ":(" then
+                    -- circle (has a TextLabel); skip finished ones. Matcha returns
+                    -- "failed to fetch text" for an empty label (= already hit).
+                    if type(txt) == "string" and labelToVK(txt) then
                         table.insert(circles, { x = px, y = py, text = txt })
+                    elseif txt == ":(" then
+                        noteResult(px, py, "MISS")
                     end
                 else
                     table.insert(rings, { x = px, y = py })
@@ -167,30 +201,28 @@ local function step(kf)
         end
 
         local info = tracked[key]
-        if not info then
-            info = { gap = gap, t = t, rate = nil, changed = t, done = false }
+        if not info and gap then
+            info = { startGap = gap, startT = t, gap = gap, changed = t, done = false }
             tracked[key] = info
-            log("new circle", c.text, "at", key, "gap", gap)
+            log("new circle", c.text, "at", key, "gap", gap, "endGap", endGap)
         end
 
-        if gap and not info.done then
-            if info.gap and info.gap - gap > 0.05 then
-                local dt = t - info.t
-                if dt > 0 then
-                    local r = (info.gap - gap) / dt
-                    info.rate = info.rate and (info.rate * 0.5 + r * 0.5) or r
-                end
-                info.t, info.changed = t, t
-            end
+        if info and gap and not info.done then
+            if info.gap - gap > 0.05 then info.changed = t end
             info.gap = gap
 
-            local timeLeft = (info.rate and info.rate > 0) and (gap / info.rate) or nil
-            local stopped = info.rate ~= nil and (t - info.changed) >= 0.05
+            -- the ring shrinks linearly, so average speed since first sighting
+            -- is the most stable estimate of its speed
+            local elapsed = t - info.startT
+            local moved = info.startGap - gap
+            local rate = (elapsed > 0.02 and moved > 1) and (moved / elapsed) or nil
+            local timeLeft = rate and ((gap - endGap) / rate) or nil
+            local stopped = rate ~= nil and (t - info.changed) >= 0.05
 
-            if gap <= 1 or stopped or (timeLeft and timeLeft <= LEAD_TIME) then
+            if gap <= endGap + 0.5 or stopped or (timeLeft and timeLeft <= LEAD_TIME) then
                 info.done = true
                 local vk = labelToVK(c.text)
-                log("fire", c.text, "gap", gap, "rate", info.rate, "timeLeft", timeLeft, "stopped", stopped)
+                log("fire", c.text, "gap", gap, "endGap", endGap, "rate", rate, "timeLeft", timeLeft, "stopped", stopped)
                 if vk then
                     tap(vk) -- direct call: task.spawn didn't run in Matcha
                 else
@@ -200,8 +232,14 @@ local function step(kf)
         end
     end
 
-    for key in pairs(tracked) do
-        if not alive[key] then tracked[key] = nil end
+    -- Matcha sometimes fails a read for a frame, so only forget a circle
+    -- after it has been gone for a while (otherwise it restarts mid-approach)
+    for key, info in pairs(tracked) do
+        if alive[key] then
+            info.seen = t
+        elseif t - (info.seen or info.startT) > 0.4 then
+            tracked[key] = nil
+        end
     end
 end
 
