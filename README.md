@@ -15,6 +15,8 @@ A press counts if it is no more than 0.06 s early and inside the hit window. The
 
 Run `miku_autocircle_matcha.lua` in Matcha while playing Miku.
 
+A small bar at the top-center of the screen shows the script is running: it says `running` while idle, turns teal and says `ACTIVE` while the circle minigame is up, and counts presses.
+
 Tuning (top of the file):
 
 - `LEAD_TIME` - how early to press (game allows up to 0.06 s)

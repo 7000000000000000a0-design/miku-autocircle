@@ -161,12 +161,65 @@ local function step(keysFrame)
 end
 
 -------------------------------------------------------------------------------
+-- On-screen indicator (Drawing API, top-center of the screen)
+-------------------------------------------------------------------------------
+local indicator = {}
+
+local function viewportWidth()
+    local ok, w = pcall(function() return workspace.CurrentCamera.ViewportSize.X end)
+    return (ok and type(w) == "number" and w > 0) and w or 1920
+end
+
+local function newDrawing(kind, props)
+    local ok, obj = pcall(Drawing.new, kind)
+    if not ok or not obj then return nil end
+    for k, v in pairs(props) do pcall(function() obj[k] = v end) end
+    return obj
+end
+
+local BOX_W, BOX_H = 230, 24
+
+indicator.bg = newDrawing("Square", {
+    Filled = true, Color = Color3.fromRGB(20, 20, 28), Transparency = 0.8,
+    Size = Vector2.new(BOX_W, BOX_H), Visible = true,
+})
+indicator.bar = newDrawing("Square", {
+    Filled = true, Color = Color3.fromRGB(57, 197, 187), Transparency = 1,
+    Size = Vector2.new(BOX_W, 2), Visible = true,
+})
+indicator.text = newDrawing("Text", {
+    Text = "", Size = 16, Center = true, Outline = true,
+    Color = Color3.fromRGB(255, 255, 255), Visible = true,
+})
+
+local hits = 0
+local function updateIndicator(active)
+    local x = viewportWidth() / 2 - BOX_W / 2
+    local y = 6
+    if indicator.bg then indicator.bg.Position = Vector2.new(x, y) end
+    if indicator.bar then indicator.bar.Position = Vector2.new(x, y + BOX_H - 2) end
+    if indicator.text then
+        indicator.text.Position = Vector2.new(x + BOX_W / 2, y + 4)
+        indicator.text.Text = ("Miku AutoCircle  |  %s  |  hits: %d"):format(active and "ACTIVE" or "running", hits)
+        indicator.text.Color = active and Color3.fromRGB(57, 197, 187) or Color3.fromRGB(255, 255, 255)
+    end
+end
+
+-- count presses for the indicator
+local rawTap = tap
+tap = function(vk)
+    hits = hits + 1
+    rawTap(vk)
+end
+
+-------------------------------------------------------------------------------
 -- Main loop
 -------------------------------------------------------------------------------
 print("[Miku AutoCircle] running")
 
 while ENABLED do
     local kf = findKeysFrame()
+    updateIndicator(kf ~= nil)
     if kf then
         local ok, err = pcall(step, kf)
         if not ok then warn("[Miku AutoCircle] " .. tostring(err)) end
@@ -176,3 +229,5 @@ while ENABLED do
         task.wait(0.25)
     end
 end
+
+for _, d in pairs(indicator) do pcall(function() d:Remove() end) end
