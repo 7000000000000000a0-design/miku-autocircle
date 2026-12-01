@@ -17,7 +17,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v12"
+local VERSION   = "v13"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -35,7 +35,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v12.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v13.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -257,7 +257,9 @@ end
   The trace logs each route's count so the next log shows which one is fresh.
 ]]
 local routeCounts = { kf = 0, dot = 0, hud = 0 }
-local hudKfIndex = nil
+local hudRange = nil      -- {first, last} index of KeysFrame's children in HUD:GetDescendants()
+local hudTick = 0
+local lastRangeLog = nil
 
 local function kfByDot()
     local ok, k = pcall(function()
@@ -277,43 +279,49 @@ local function readKeysFrame(kf)
         if #d > #best then best = d end
     end
 
-    -- HUD:GetDescendants() is the route that stays fresh (v11 log), but
-    -- checking every descendant's Parent cost ~50ms. Descendants come in
-    -- tree order, so KeysFrame's children sit right after KeysFrame itself:
-    -- remember where KeysFrame is and only read that short slice.
+    -- HUD:GetDescendants() is the route that stays fresh (v11 log). Fetching
+    -- the list is cheap (~5ms); checking every entry's Parent is what cost
+    -- ~50ms. v12 assumed tree order (KeysFrame's children right after it) and
+    -- found nothing, so Matcha's order is different. v13: a full check every
+    -- 8th frame records WHERE KeysFrame's children sit in the list; the other
+    -- frames only check a window around that range.
     local t0 = clock()
     local hud = get(kf, "Parent")
     local ok, desc = pcall(function() return hud:GetDescendants() end)
     local t1 = clock()
     if ok and type(desc) == "table" then
-        if not (hudKfIndex and desc[hudKfIndex] and get(desc[hudKfIndex], "Name") == "KeysFrame") then
-            hudKfIndex = nil
-            for i, o in ipairs(desc) do
-                if get(o, "Name") == "KeysFrame" then hudKfIndex = i; break end
+        hudTick = hudTick + 1
+        local lo, hi, full
+        if hudRange and hudTick % 8 ~= 0 then
+            lo = math.max(1, hudRange[1] - 12)
+            hi = math.min(#desc, hudRange[2] + 40)
+        else
+            lo, hi, full = 1, #desc, true
+        end
+        local slice, first, last = {}, nil, nil
+        for i = lo, hi do
+            local p = get(desc[i], "Parent")
+            if p and get(p, "Name") == "KeysFrame" then
+                slice[#slice + 1] = desc[i]
+                first = first or i
+                last = i
             end
         end
-        if hudKfIndex then
-            local slice = {}
-            local i = hudKfIndex + 1
-            while desc[i] do
-                local p = get(desc[i], "Parent")
-                local pn = p and get(p, "Name")
-                if pn == "KeysFrame" then
-                    slice[#slice + 1] = desc[i]
-                elseif pn == nil then
-                    -- unreadable: skip it but keep going
-                else
-                    -- a descendant of a circle (its TextLabel) keeps us inside
-                    -- KeysFrame's subtree; anything else means we've left it
-                    local gp = get(p, "Parent")
-                    if not (gp and get(gp, "Name") == "KeysFrame") then break end
-                end
-                i = i + 1
-            end
-            local h = readObjects(slice, false)
-            routeCounts.hud = #h
-            if #h > #best then best = h end
+        if first then
+            hudRange = { first, last }
+        elseif full then
+            hudRange = nil
         end
+        if full and DEBUG then
+            local key = tostring(first) .. "-" .. tostring(last) .. "/" .. #desc
+            if key ~= lastRangeLog then
+                lastRangeLog = key
+                log("hud full scan: KeysFrame children at", key)
+            end
+        end
+        local h = readObjects(slice, false)
+        routeCounts.hud = #h
+        if #h > #best then best = h end
     end
     routeCounts.hudMs = math.floor((t1 - t0) * 1000) .. "+" .. math.floor((clock() - t1) * 1000)
 
