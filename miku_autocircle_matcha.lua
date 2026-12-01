@@ -13,7 +13,7 @@
   and logs what it sees so problems show in the console.
 ]]
 
-local VERSION   = "v6"
+local VERSION   = "v7"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -31,7 +31,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v6.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v7.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -214,6 +214,15 @@ local function step(kf)
         end
 
         local info = tracked[key]
+
+        -- The game reuses the same few spots. If the ring at this spot is big
+        -- again, it's a NEW note at the same position: start tracking fresh.
+        if info and gap and gap > info.gap + 15 then
+            log("respawn at", key, "gap", gap, "(was", info.gap, ")")
+            tracked[key] = nil
+            info = nil
+        end
+
         if not info and gap then
             info = { startGap = gap, startT = t, gap = gap, changed = t, done = false }
             tracked[key] = info
@@ -234,7 +243,16 @@ local function step(kf)
 
             -- only fire once we've actually watched this ring shrink (rate known);
             -- a ring first seen already at/under the end gap is a misread
-            if rate and (gap <= endGap + 1 or stopped or (timeLeft and timeLeft <= LEAD_TIME)) then
+            -- first seen already at the end (we missed its approach): if it
+            -- reads at the end twice in a row it's real, and the window is open
+            if gap <= endGap + 1 then
+                info.endReads = (info.endReads or 0) + 1
+            else
+                info.endReads = 0
+            end
+            local lateButReal = rate == nil and info.endReads >= 2
+
+            if lateButReal or (rate and (gap <= endGap + 1 or stopped or (timeLeft and timeLeft <= LEAD_TIME))) then
                 info.done = true
                 local vk = labelToVK(c.text)
                 log("fire", c.text, "gap", gap, "endGap", endGap, "rate", rate, "timeLeft", timeLeft, "stopped", stopped)
