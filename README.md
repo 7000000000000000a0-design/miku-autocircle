@@ -10,7 +10,7 @@ Run in Matcha while playing Miku:
 loadstring(httpget("https://raw.githubusercontent.com/7000000000000000a0-design/miku-autocircle/main/miku_autocircle_matcha.lua"))()
 ```
 
-A bar at the top-center of the screen shows the version, whether the minigame is active, and press/miss counts. Starting a new copy stops the previous one (v6+).
+The on-screen status bar is off by default; run `getgenv().MikuACShowBar = true` before loading to show it. Starting a new copy stops the previous one (v6+).
 
 ## How it works
 
