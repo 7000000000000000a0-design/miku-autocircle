@@ -13,7 +13,7 @@
   and logs what it sees so problems show in the console.
 ]]
 
-local VERSION   = "v8"
+local VERSION   = "v9"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -31,7 +31,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v8.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v9.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -158,6 +158,11 @@ end
 
 local ringPropsLogged = false
 
+-- press when the ring is this far (as a fraction of the template gap, ~3px of
+-- ~83px = ~0.01s at the game's ring speed) from its end position
+local FIRE_EXTRA_RATIO = 3 / 82.92
+local pressedInZone = {}  -- [spotKey] = presses for rings still in the finishing zone
+
 -- log a MISS once per failed circle (the game sets its label to ":(")
 local resultLogged = {}
 local misses = 0
@@ -212,99 +217,76 @@ local function step(kf)
         end
     end
 
-    local t = clock()
-    local alive = {}
+    --[[
+      v9: counting instead of tracking.
+      Matcha can't tell us which object is which between reads, and notes
+      reuse the same spots and overlap, so per-note tracking kept breaking.
 
+      Instead, every frame, per spot: count the rings that are in the
+      "finishing zone" (gap within a few px of the end gap). Each such ring
+      needs exactly one press. Keep a count of presses for rings still in
+      the zone; when a ring leaves the zone (judged: it pops bigger, falls
+      away or disappears) the count drops with it. If there are more rings
+      in the zone than presses, press once.
+    ]]
+    local fireGap = endGap + FIRE_EXTRA_RATIO * (endGap / END_RATIO) -- ~3px before the end
+
+    local spots = {}  -- [spotKey] = { text, zone = count }
+    local function spotOf(c)
+        return string.format("%d|%d", math.floor(c.x + 0.5), math.floor(c.y + 0.5))
+    end
     for _, c in ipairs(circles) do
-        local key = string.format("%d|%d|%s", math.floor(c.x + 0.5), math.floor(c.y + 0.5), c.text)
-        alive[key] = true
+        local k = spotOf(c)
+        spots[k] = spots[k] or { text = c.text, zone = 0, x = c.x, y = c.y }
+    end
 
-        -- candidate rings for this circle: centered on it (corner up-left, dx≈dy)
-        local gaps = {}
-        for _, r in ipairs(rings) do
-            local dx, dy = c.x - r.x, c.y - r.y
-            if dx > -3 and dy > -3 and math.abs(dx - dy) < 15 then
-                table.insert(gaps, math.max(dx, dy))
+    for _, r in ipairs(rings) do
+        -- pair the ring with the spot it's centered on (corner up-left, dx≈dy)
+        local bestK, bestG
+        for k, s in pairs(spots) do
+            local dx, dy = s.x - r.x, s.y - r.y
+            if dx > -3 and dy > -3 and math.abs(dx - dy) < 6 then
+                local g = math.max(dx, dy)
+                if not bestG or g < bestG then bestK, bestG = k, g end
             end
         end
-        local maxGap
-        for _, g in ipairs(gaps) do
-            if not maxGap or g > maxGap then maxGap = g end
-        end
-
-        local info = tracked[key]
-
-        -- The game reuses the same few spots. If a ring at this spot is big
-        -- again, it's a NEW note at the same position: start tracking fresh.
-        if info and maxGap and maxGap > info.gap + 15 then
-            log("respawn at", key, "gap", maxGap, "(was", info.gap, ")")
-            tracked[key] = nil
-            info = nil
-        end
-
-        -- pick the ring: new note -> the biggest ring (old ones are already small);
-        -- known note -> the ring whose gap is closest to the last one we saw
-        local gap
-        if not info then
-            gap = maxGap
-        else
-            local bestD
-            for _, g in ipairs(gaps) do
-                local d = math.abs(g - info.gap)
-                if not bestD or d < bestD then gap, bestD = g, d end
-            end
-        end
-
-        if not info and gap then
-            info = { startGap = gap, startT = t, gap = gap, changed = t, done = false }
-            tracked[key] = info
-            log("new circle", c.text, "at", key, "gap", gap, "endGap", endGap)
-        end
-
-        if info and gap and not info.done then
-            if info.gap - gap > 0.05 then info.changed = t end
-            info.gap = gap
-
-            -- the ring shrinks linearly, so average speed since first sighting
-            -- is the most stable estimate of its speed
-            local elapsed = t - info.startT
-            local moved = info.startGap - gap
-            local rate = (elapsed > 0.02 and moved > 1) and (moved / elapsed) or nil
-            local timeLeft = rate and ((gap - endGap) / rate) or nil
-            local stopped = rate ~= nil and (t - info.changed) >= 0.05
-
-            -- only fire once we've actually watched this ring shrink (rate known);
-            -- a ring first seen already at/under the end gap is a misread
-            -- first seen already at the end (we missed its approach): if it
-            -- reads at the end twice in a row it's real, and the window is open
-            if gap <= endGap + 1 then
-                info.endReads = (info.endReads or 0) + 1
-            else
-                info.endReads = 0
-            end
-            local lateButReal = rate == nil and info.endReads >= 2
-
-            if lateButReal or (rate and (gap <= endGap + 1 or stopped or (timeLeft and timeLeft <= LEAD_TIME))) then
-                info.done = true
-                local vk = labelToVK(c.text)
-                log("fire", c.text, "gap", gap, "endGap", endGap, "rate", rate, "timeLeft", timeLeft, "stopped", stopped)
-                if vk then
-                    tap(vk) -- direct call: task.spawn didn't run in Matcha
-                else
-                    log("unknown key label:", c.text)
-                end
-            end
+        if bestK and bestG >= endGap - 2 and bestG <= fireGap then
+            spots[bestK].zone = spots[bestK].zone + 1
         end
     end
 
-    -- Matcha sometimes fails a read for a frame, so only forget a circle
-    -- after it has been gone for a while (otherwise it restarts mid-approach)
-    for key, info in pairs(tracked) do
-        if alive[key] then
-            info.seen = t
-        elseif t - (info.seen or info.startT) > 0.4 then
-            tracked[key] = nil
+    local t = clock()
+    for k, s in pairs(spots) do
+        local st = pressedInZone[k]
+        if not st then
+            st = { pressed = 0, lowSince = nil, seen = t }
+            pressedInZone[k] = st
         end
+        st.seen = t
+
+        -- a ring left the zone (was judged): lower the count, but only if it
+        -- stays lower for 60ms, so a one-frame misread can't cause a re-press
+        if s.zone < st.pressed then
+            st.lowSince = st.lowSince or t
+            if t - st.lowSince >= 0.06 then
+                st.pressed = s.zone
+                st.lowSince = nil
+            end
+        else
+            st.lowSince = nil
+        end
+
+        if s.zone > st.pressed then
+            local vk = labelToVK(s.text)
+            log(string.format("%.3f", t), "fire", s.text, "spot", k, "inZone", s.zone, "alreadyPressed", st.pressed)
+            if vk then tap(vk) end
+            st.pressed = st.pressed + 1
+        end
+    end
+
+    -- spots gone for a while (no live circle): forget
+    for k, st in pairs(pressedInZone) do
+        if t - st.seen > 0.3 then pressedInZone[k] = nil end
     end
 end
 
@@ -379,6 +361,7 @@ while stillCurrent() do
         wait_()
     else
         tracked = {}
+        pressedInZone = {}
         wait_(0.25)
     end
 end
