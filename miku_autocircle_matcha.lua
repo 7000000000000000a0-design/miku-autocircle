@@ -1,7 +1,8 @@
 --[[
   Hatsune Miku auto-circle (Matcha, external / no hooks)
 
-  Game logic (PlayerGui.HUD.KeysFrame.MikuOsu1, answers MikuCheck):
+  Game logic - two minigames with identical rules:
+    HUD.KeysFrame.MikuOsu1 (MikuCheck) and HUD.MikuFrame.MikuOsu (MikuCheck2)
     * Two labels spawn in KeysFrame at the same spot:
         - circle: TextLabel child shows the key (e.g. "1")
         - ring:   shrinks linearly until it reaches its final size
@@ -17,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v13"
+local VERSION   = "v14"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -35,7 +36,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v13.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v14.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -128,15 +129,18 @@ local function tap(vk)
 end
 
 -------------------------------------------------------------------------------
--- Find KeysFrame
+-- Find the minigame frames
 -------------------------------------------------------------------------------
 local Players = game:GetService("Players")
 local LocalPlayer = Players.LocalPlayer
 
-local function findKeysFrame()
+local function findHud()
     local pg = child(LocalPlayer, "PlayerGui")
-    local hud = pg and child(pg, "HUD")
-    return hud and child(hud, "KeysFrame")
+    return pg and child(pg, "HUD")
+end
+
+local function findFrame(hud, name)
+    return hud and child(hud, name)
 end
 
 -------------------------------------------------------------------------------
@@ -159,10 +163,13 @@ local tracked = {}   -- [key] = { startGap, startT, gap, t, changed, done }
 -- (the ring ends slightly bigger than the circle). That end gap is ~10% of the
 -- template gap (Circle vs Ring templates in KeysFrame), so we scale it per
 -- screen resolution instead of hardcoding pixels.
+local S  -- state of the frame being processed (declared here so every function below sees it)
 local END_RATIO = 8.29 / 82.92
 local DEFAULT_END_GAP = 8.29
 
-local function endGapFor(kf)
+-- End gap from the hidden templates (works for KeysFrame: template gap ~83px).
+-- Returns nil if the templates don't give a usable gap.
+function templateEndGap(kf)
     local c = child(kf, "Circle")
     local r = child(kf, "Ring")
     local cx = c and xy(get(c, "AbsolutePosition"))
@@ -170,6 +177,17 @@ local function endGapFor(kf)
     if cx and rx and cx - rx > 10 then
         return (cx - rx) * END_RATIO
     end
+    return nil
+end
+
+-- End gap for the current frame (S). Rings always start at the template
+-- size, so the biggest ring gap seen in this frame is the start gap; the end
+-- gap is ~10% of it (both minigames tween the ring from 0.5 to 0.32 around a
+-- 0.3 circle). Used when the templates don't give a gap (e.g. MikuFrame).
+local function endGapFor(kf)
+    local g = templateEndGap(kf)
+    if g then return g end
+    if S.maxGap and S.maxGap > 20 then return S.maxGap * END_RATIO end
     return DEFAULT_END_GAP
 end
 
@@ -181,7 +199,30 @@ local ringPropsLogged = false
 -- early, and Matcha's reads lag the game a little, so this lands safely even
 -- when a frame is slow (v11 frames were up to ~65ms apart).
 local FIRE_EXTRA_RATIO = 9 / 82.92
-local pressedInZone = {}  -- [spotKey] = presses for rings still in the finishing zone
+--[[
+  Miku's kit has TWO timing minigames with identical rules:
+    KeysFrame  (HUD.KeysFrame.MikuOsu1, answers MikuCheck)
+    MikuFrame  (HUD.MikuFrame.MikuOsu,  answers MikuCheck2) - centered frame
+  Each frame gets its own state (its own spots, presses and HUD-scan window).
+  S always points at the state of the frame being processed.
+]]
+local FRAME_NAMES = { "KeysFrame", "MikuFrame" }
+local states = {}
+local function newState(name)
+    return {
+        name = name,
+        pressed = {},         -- [spotKey] = { pressed, lowSince, seen }
+        routeCounts = { kf = 0, dot = 0, hud = 0 },
+        hudRange = nil,       -- {first, last} index of this frame's children in HUD:GetDescendants()
+        hudTick = 0,
+        lastRangeLog = nil,
+        lastTrace = 0,
+        lastNonEmpty = 0,
+        seen = false,
+    }
+end
+for _, n in ipairs(FRAME_NAMES) do states[n] = newState(n) end
+S = states.KeysFrame
 
 -- log a MISS once per failed circle (the game sets its label to ":(")
 local resultLogged = {}
@@ -229,7 +270,7 @@ local function readObjects(list, viaDescendants)
                 -- descendants include the circles' TextLabels: keep only
                 -- direct children of KeysFrame
                 local p = get(obj, "Parent")
-                direct = p ~= nil and get(p, "Name") == "KeysFrame"
+                direct = p ~= nil and get(p, "Name") == S.name
             end
             if direct then
                 local px, py = xy(get(obj, "AbsolutePosition"))
@@ -256,26 +297,40 @@ end
     ffc    - KeysFrame:FindFirstChild("Img") chain is probed for the trace only
   The trace logs each route's count so the next log shows which one is fresh.
 ]]
-local routeCounts = { kf = 0, dot = 0, hud = 0 }
-local hudRange = nil      -- {first, last} index of KeysFrame's children in HUD:GetDescendants()
-local hudTick = 0
-local lastRangeLog = nil
+
+
+
+
 
 local function kfByDot()
     local ok, k = pcall(function()
-        return game:GetService("Players").LocalPlayer.PlayerGui.HUD.KeysFrame
+        return game:GetService("Players").LocalPlayer.PlayerGui.HUD[S.name]
     end)
     return ok and k or nil
 end
 
+-- HUD:GetDescendants() is fetched once per loop and shared by both frames
+local loopId = 0
+local descCache = { id = -1, list = nil, ms = 0 }
+local function hudDescendants(hud)
+    if descCache.id ~= loopId then
+        local t0 = clock()
+        local ok, desc = pcall(function() return hud:GetDescendants() end)
+        descCache.id = loopId
+        descCache.list = (ok and type(desc) == "table") and desc or nil
+        descCache.ms = math.floor((clock() - t0) * 1000)
+    end
+    return descCache.list
+end
+
 local function readKeysFrame(kf)
     local best = readObjects(children(kf), false)
-    routeCounts.kf = #best
+    S.routeCounts.kf = #best
 
     local kd = kfByDot()
     if kd then
         local d = readObjects(children(kd), false)
-        routeCounts.dot = #d
+        S.routeCounts.dot = #d
         if #d > #best then best = d end
     end
 
@@ -285,61 +340,58 @@ local function readKeysFrame(kf)
     -- found nothing, so Matcha's order is different. v13: a full check every
     -- 8th frame records WHERE KeysFrame's children sit in the list; the other
     -- frames only check a window around that range.
-    local t0 = clock()
     local hud = get(kf, "Parent")
-    local ok, desc = pcall(function() return hud:GetDescendants() end)
+    local desc = hud and hudDescendants(hud)
     local t1 = clock()
-    if ok and type(desc) == "table" then
-        hudTick = hudTick + 1
+    if desc then
+        S.hudTick = S.hudTick + 1
         local lo, hi, full
-        if hudRange and hudTick % 8 ~= 0 then
-            lo = math.max(1, hudRange[1] - 12)
-            hi = math.min(#desc, hudRange[2] + 40)
+        if S.hudRange and S.hudTick % 8 ~= 0 then
+            lo = math.max(1, S.hudRange[1] - 12)
+            hi = math.min(#desc, S.hudRange[2] + 40)
         else
             lo, hi, full = 1, #desc, true
         end
         local slice, first, last = {}, nil, nil
         for i = lo, hi do
             local p = get(desc[i], "Parent")
-            if p and get(p, "Name") == "KeysFrame" then
+            if p and get(p, "Name") == S.name then
                 slice[#slice + 1] = desc[i]
                 first = first or i
                 last = i
             end
         end
         if first then
-            hudRange = { first, last }
+            S.hudRange = { first, last }
         elseif full then
-            hudRange = nil
+            S.hudRange = nil
         end
         if full and DEBUG then
             local key = tostring(first) .. "-" .. tostring(last) .. "/" .. #desc
-            if key ~= lastRangeLog then
-                lastRangeLog = key
-                log("hud full scan: KeysFrame children at", key)
+            if key ~= S.lastRangeLog then
+                S.lastRangeLog = key
+                log("hud full scan:", S.name, "children at", key)
             end
         end
         local h = readObjects(slice, false)
-        routeCounts.hud = #h
+        S.routeCounts.hud = #h
         if #h > #best then best = h end
     end
-    routeCounts.hudMs = math.floor((t1 - t0) * 1000) .. "+" .. math.floor((clock() - t1) * 1000)
+    S.routeCounts.hudMs = descCache.ms .. "+" .. math.floor((clock() - t1) * 1000)
 
-    return best, routeCounts.kf, routeCounts.dot
+    return best, S.routeCounts.kf, S.routeCounts.dot
 end
 
 -- Trace every ~40ms: what Matcha sees (and from which list), including
 -- frames where it sees nothing, so blind spots are visible in the log.
-local lastTrace = 0
-local lastNonEmpty = 0
 local function trace(objs, nChildren, nDesc)
     local t = clock()
-    if t - lastTrace < 0.04 then return end
-    lastTrace = t
+    if t - S.lastTrace < 0.04 then return end
+    S.lastTrace = t
     -- log empty frames only within 3s of seeing something (shows blind spots
     -- during a round without spamming the log between rounds)
-    if #objs > 0 then lastNonEmpty = t
-    elseif t - lastNonEmpty > 3 then return end
+    if #objs > 0 then S.lastNonEmpty = t
+    elseif t - S.lastNonEmpty > 3 then return end
     local parts = {}
     for _, o in ipairs(objs) do
         if o.circle then
@@ -357,8 +409,8 @@ local function trace(objs, nChildren, nDesc)
         local fx, fy = xy(get(f, "AbsolutePosition"))
         ffcInfo = string.format("%s,%s", tostring(fx and math.floor(fx)), tostring(fy and math.floor(fy)))
     end
-    log(string.format("%.3f T kf=%d dot=%d hud=%d(%sms) ffc=%s used=%d %s", t, routeCounts.kf, routeCounts.dot,
-        routeCounts.hud, tostring(routeCounts.hudMs), ffcInfo, #objs, table.concat(parts, " ")))
+    log(string.format("%.3f T %s kf=%d dot=%d hud=%d(%sms) ffc=%s used=%d %s", t, S.name, S.routeCounts.kf, S.routeCounts.dot,
+        S.routeCounts.hud, tostring(S.routeCounts.hudMs), ffcInfo, #objs, table.concat(parts, " ")))
 end
 
 local function step(kf)
@@ -413,17 +465,27 @@ local function step(kf)
                 if not bestG or g < bestG then bestK, bestG = k, g end
             end
         end
-        if bestK and bestG >= endGap - 2 and bestG <= fireGap then
-            spots[bestK].zone = spots[bestK].zone + 1
+        if bestK then
+            -- calibration for frames without usable templates: the biggest
+            -- gap seen is a ring at its starting size
+            if bestG > (S.maxGap or 0) and bestG < 600 then
+                if not S.maxGap or bestG > S.maxGap * 1.05 then
+                    log("calibrate", S.name, "start gap", bestG, "-> endGap", bestG * END_RATIO)
+                end
+                S.maxGap = bestG
+            end
+            if bestG >= endGap - 2 and bestG <= fireGap then
+                spots[bestK].zone = spots[bestK].zone + 1
+            end
         end
     end
 
     local t = clock()
     for k, s in pairs(spots) do
-        local st = pressedInZone[k]
+        local st = S.pressed[k]
         if not st then
             st = { pressed = 0, lowSince = nil, seen = t }
-            pressedInZone[k] = st
+            S.pressed[k] = st
         end
         st.seen = t
 
@@ -441,15 +503,15 @@ local function step(kf)
 
         if s.zone > st.pressed then
             local vk = labelToVK(s.text)
-            log(string.format("%.3f", t), "fire", s.text, "spot", k, "inZone", s.zone, "alreadyPressed", st.pressed)
+            log(string.format("%.3f", t), "fire", S.name, s.text, "spot", k, "inZone", s.zone, "alreadyPressed", st.pressed)
             if vk then tap(vk) end
             st.pressed = st.pressed + 1
         end
     end
 
     -- spots gone for a while (no live circle): forget
-    for k, st in pairs(pressedInZone) do
-        if t - st.seen > 0.3 then pressedInZone[k] = nil end
+    for k, st in pairs(S.pressed) do
+        if t - st.seen > 0.3 then S.pressed[k] = nil end
     end
 end
 
@@ -474,7 +536,12 @@ local function updateIndicator(active)
         local vx = xy(get(cam, "ViewportSize"))
         if vx then w = vx end
         label.Position = Vector2.new(w / 2, 8)
-        label.Text = string.format("Miku AutoCircle %s | %s | presses: %d | misses: %d", VERSION, active and "ACTIVE" or "running", hits, misses)
+        local which = {}
+        for _, n in ipairs(FRAME_NAMES) do
+            if states[n].seen then which[#which + 1] = (n == "KeysFrame") and "circles" or "center" end
+        end
+        label.Text = string.format("Miku AutoCircle %s | %s | presses: %d | misses: %d", VERSION,
+            active and ("ACTIVE: " .. table.concat(which, "+")) or "running", hits, misses)
     end)
 end
 
@@ -485,47 +552,47 @@ log("started", VERSION, "run", RUN_ID, "Drawing:", label ~= nil, "keypress:", ty
     "tick:", type(tick), "writefile:", type(writefile), "player:", LocalPlayer and get(LocalPlayer, "Name"))
 flushLog()
 
--- one-time dump of what KeysFrame looks like the first time an Img shows up
-local dumped = false
-local function dumpFrame(kf)
-    for _, c in ipairs(children(kf)) do
-        local sx, sy = xy(get(c, "AbsoluteSize"))
-        local px, py = xy(get(c, "AbsolutePosition"))
-        local lbl = child(c, "TextLabel")
-        log("  child", get(c, "Name"), get(c, "ClassName"), "abs size", sx, sy, "abs pos", px, py,
-            "label", lbl and get(lbl, "Text"))
-    end
-end
-
-local lastSeen = false
 local lastFlush = clock()
 while stillCurrent() do
     if clock() - lastFlush > 1 then lastFlush = clock(); flushLog() end
-    local kf = findKeysFrame()
-    if kf and not dumped then
-        for _, c in ipairs(children(kf)) do
-            if get(c, "Name") == "Img" then
-                dumped = true
-                log("first Img seen, KeysFrame contents:")
-                dumpFrame(kf)
-                break
+    loopId = loopId + 1
+    local hud = findHud()
+    local anyActive = false
+
+    for _, name in ipairs(FRAME_NAMES) do
+        S = states[name]
+        local frame = findFrame(hud, name)
+        if (frame ~= nil) ~= S.seen then
+            S.seen = frame ~= nil
+            log(name, S.seen and "found" or "not found")
+            if S.seen then
+                -- log the templates once per appearance (helps check geometry)
+                local c = child(frame, "Circle")
+                local r = child(frame, "Ring")
+                local cx, cy, rx, ry
+                if c then cx, cy = xy(get(c, "AbsolutePosition")) end
+                if r then rx, ry = xy(get(r, "AbsolutePosition")) end
+                log("  templates", name, "circle", cx, cy, "ring", rx, ry, "templateEndGap", templateEndGap(frame))
+            else
+                -- frame closed: reset its state (keep the size calibration)
+                local keep = S.maxGap
+                states[name] = newState(name)
+                states[name].maxGap = keep
+                S = states[name]
             end
         end
+        if frame then
+            anyActive = true
+            local ok, err = pcall(step, frame)
+            if not ok then log("ERROR in step", name, err) end
+        end
     end
-    if (kf ~= nil) ~= lastSeen then
-        lastSeen = kf ~= nil
-        log("KeysFrame", lastSeen and "found" or "not found")
-    end
-    updateIndicator(kf ~= nil)
 
-    if kf then
-        local ok, err = pcall(step, kf)
-        if not ok then log("ERROR in step:", err) end
+    updateIndicator(anyActive)
+    if anyActive then
         wait_()
     else
-        tracked = {}
-        pressedInZone = {}
-        wait_(0.25)
+        wait_(0.05) -- idle: check often so the first circle of a move isn't missed
     end
 end
 

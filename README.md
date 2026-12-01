@@ -14,7 +14,7 @@ A bar at the top-center of the screen shows the version, whether the minigame is
 
 ## How it works
 
-The game's handler (`PlayerGui.HUD.KeysFrame.MikuOsu1`, answering the `MikuCheck` RemoteFunction) spawns a **circle** (its `TextLabel` shows the key) and a **ring** at the same spot. The ring shrinks linearly; a press counts if it is at most 0.06 s early or inside the short window after the ring finishes.
+Miku has two timing minigames with identical rules: `HUD.KeysFrame.MikuOsu1` (`MikuCheck`) and the centered `HUD.MikuFrame.MikuOsu` (`MikuCheck2`). The script handles both. Each one spawns a **circle** (its `TextLabel` shows the key) and a **ring** at the same spot. The ring shrinks linearly; a press counts if it is at most 0.06 s early or inside the short window after the ring finishes.
 
 Matcha is an external reader, so the script works within its limits:
 
