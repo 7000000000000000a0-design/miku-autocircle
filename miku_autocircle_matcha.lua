@@ -1,19 +1,23 @@
 --[[
-  Hatsune Miku auto-circle (Matcha, external / no hooks)  v2
+  Hatsune Miku auto-circle (Matcha, external / no hooks)
 
   Game logic (PlayerGui.HUD.KeysFrame.MikuOsu1, answers MikuCheck):
-    * Two "Img" labels spawn in KeysFrame at the same spot:
-        - circle: TextLabel child shows the key (e.g. "3")
+    * Two labels spawn in KeysFrame at the same spot:
+        - circle: TextLabel child shows the key (e.g. "1")
         - ring:   shrinks linearly until it reaches its final size
     * After the ring finishes shrinking, a short hit window opens.
       Pressing up to 0.06s before the ring finishes also counts.
 
-  v2: uses only AbsoluteSize / AbsolutePosition / Text / Name reads,
-  presses when the ring is about to finish OR has stopped shrinking,
-  and logs what it sees so problems show in the console.
+  How this script works with Matcha's limits:
+    * Only AbsolutePosition and label Text are read (AbsoluteSize reads 0).
+    * A ring's corner slides toward its circle's corner as it shrinks; the
+      "gap" between them tells how close the ring is to finishing.
+    * Per spot, it counts rings ~3px from finishing and presses once per ring.
+    * The child list is read two ways and Name is not trusted (see v10 notes).
+    * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v9.1"
+local VERSION   = "v10"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -31,7 +35,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v9_trace.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v10.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -47,11 +51,24 @@ local function log(...)
     end
 end
 
+-- append only the new lines when Matcha has appendfile (cheap); otherwise
+-- rewrite the whole file
+local flushedUpTo = 0
+local logStarted = false
 local function flushLog()
-    if logDirty and type(writefile) == "function" then
-        logDirty = false
+    if not logDirty or type(writefile) ~= "function" then return end
+    logDirty = false
+    if type(appendfile) == "function" and logStarted then
+        local chunk = {}
+        for i = flushedUpTo + 1, #logLines do chunk[#chunk + 1] = logLines[i] end
+        if #chunk > 0 then
+            pcall(appendfile, LOG_FILE, "\n" .. table.concat(chunk, "\n"))
+        end
+    else
         pcall(writefile, LOG_FILE, table.concat(logLines, "\n"))
+        logStarted = true
     end
+    flushedUpTo = #logLines
 end
 
 local clock = (type(tick) == "function" and tick) or (type(os) == "table" and os.clock) or function() return 0 end
@@ -175,75 +192,103 @@ function noteResult(px, py, what)
     log(what, "at", math.floor(px), math.floor(py))
 end
 
--- Trace: every ~40ms, record every Img Matcha can see (position, label,
--- transparency) so we can see exactly what happens at a spot that misses.
-local lastTrace = 0
-local function trace(kf)
-    local t = clock()
-    if t - lastTrace < 0.04 then return end
-    lastTrace = t
-    local parts = {}
-    for _, img in ipairs(children(kf)) do
-        if get(img, "Name") == "Img" then
-            local lbl = child(img, "TextLabel")
-            local px, py = xy(get(img, "AbsolutePosition"))
-            local tr = get(img, "ImageTransparency")
-            local vis = get(img, "Visible")
-            if lbl then
-                table.insert(parts, string.format("C(%s,%s,'%s',tr=%s,v=%s)",
-                    tostring(px and math.floor(px)), tostring(py and math.floor(py)),
-                    tostring(get(lbl, "Text")), tostring(tr), tostring(vis)))
-            else
-                table.insert(parts, string.format("R(%s,%s,tr=%s,v=%s)",
-                    tostring(px and math.floor(px)), tostring(py and math.floor(py)), tostring(tr), tostring(vis)))
+-------------------------------------------------------------------------------
+-- Reading KeysFrame (v10)
+--
+-- The v9.1 trace showed that after the first wave of notes, Matcha sometimes
+-- doesn't show NEW circles for 0.4-1s while still showing old ones vanish.
+-- The missed notes spawned and failed inside those blind spots. The most
+-- likely cause is Matcha caching the Name of recycled objects, so a new
+-- circle can come back named like a destroyed object and the old
+-- `Name == "Img"` filter dropped it.
+--
+-- So v10 does NOT filter on Name: every child with an on-screen position
+-- counts (sounds/scripts have none), except the two hidden templates. And
+-- the child list is read two ways (GetChildren and GetDescendants); whichever
+-- one sees more objects is used, so one stale list can't blind the script.
+-------------------------------------------------------------------------------
+local function labelOf(obj)
+    local lbl = child(obj, "TextLabel")
+    if lbl then return true, get(lbl, "Text") end
+    for _, ch in ipairs(children(obj)) do
+        if get(ch, "ClassName") == "TextLabel" then return true, get(ch, "Text") end
+    end
+    return false, nil
+end
+
+local function readObjects(list, viaDescendants)
+    local out = {}
+    for _, obj in ipairs(list) do
+        local name = get(obj, "Name")
+        if name ~= "Circle" and name ~= "Ring" then -- skip the hidden templates
+            local direct = true
+            if viaDescendants then
+                -- descendants include the circles' TextLabels: keep only
+                -- direct children of KeysFrame
+                local p = get(obj, "Parent")
+                direct = p ~= nil and get(p, "Name") == "KeysFrame"
+            end
+            if direct then
+                local px, py = xy(get(obj, "AbsolutePosition"))
+                if px and not (px < 5 and py < 5) then -- 0,0 = Matcha misread
+                    local isCircle, txt = labelOf(obj)
+                    out[#out + 1] = { x = px, y = py, circle = isCircle, text = txt, name = name }
+                end
             end
         end
     end
-    if #parts > 0 then
-        log(string.format("%.3f", t), "T", table.concat(parts, " "))
+    return out
+end
+
+local function readKeysFrame(kf)
+    local a = readObjects(children(kf), false)
+    local b = {}
+    local ok, desc = pcall(function() return kf:GetDescendants() end)
+    if ok and type(desc) == "table" then b = readObjects(desc, true) end
+    if #b > #a then return b, #a, #b end
+    return a, #a, #b
+end
+
+-- Trace every ~40ms: what Matcha sees (and from which list), including
+-- frames where it sees nothing, so blind spots are visible in the log.
+local lastTrace = 0
+local lastNonEmpty = 0
+local function trace(objs, nChildren, nDesc)
+    local t = clock()
+    if t - lastTrace < 0.04 then return end
+    lastTrace = t
+    -- log empty frames only within 3s of seeing something (shows blind spots
+    -- during a round without spamming the log between rounds)
+    if #objs > 0 then lastNonEmpty = t
+    elseif t - lastNonEmpty > 3 then return end
+    local parts = {}
+    for _, o in ipairs(objs) do
+        if o.circle then
+            parts[#parts + 1] = string.format("C(%d,%d,'%s',%s)", math.floor(o.x), math.floor(o.y),
+                tostring(o.text), tostring(o.name))
+        else
+            parts[#parts + 1] = string.format("R(%d,%d,%s)", math.floor(o.x), math.floor(o.y), tostring(o.name))
+        end
     end
+    log(string.format("%.3f T ch=%d desc=%d %s", t, nChildren, nDesc, table.concat(parts, " ")))
 end
 
 local function step(kf)
-    trace(kf)
+    local objs, nChildren, nDesc = readKeysFrame(kf)
+    trace(objs, nChildren, nDesc)
     local circles, rings = {}, {}
     local endGap = endGapFor(kf)
 
-    for _, img in ipairs(children(kf)) do
-        if get(img, "Name") == "Img" then
-            local lbl = child(img, "TextLabel")
-            local txt = lbl and get(lbl, "Text")
-            local px, py = xy(get(img, "AbsolutePosition"))
-            if px then
-                if lbl then
-                    -- circle (has a TextLabel); skip finished ones. Matcha returns
-                    -- "failed to fetch text" for an empty label (= already hit).
-                    -- px/py near 0,0 = Matcha misread; ignore (it caused stray presses)
-                    if px < 5 and py < 5 then
-                        -- skip
-                    elseif type(txt) == "string" and labelToVK(txt) then
-                        table.insert(circles, { x = px, y = py, text = txt })
-                    elseif txt == ":(" then
-                        noteResult(px, py, "MISS")
-                    end
-                elseif not (px < 5 and py < 5) then
-                    -- Old rings linger ~1.5s after being judged: a hit fades them
-                    -- (ImageTransparency -> 1), a miss turns them red. Skip those,
-                    -- or a new note at the same spot gets paired with the old ring.
-                    local tr = get(img, "ImageTransparency")
-                    local col = get(img, "ImageColor3")
-                    local cr = col and get(col, "R")
-                    local cg = col and get(col, "G")
-                    local fading = type(tr) == "number" and tr > 0.05
-                    local red = type(cr) == "number" and type(cg) == "number" and cr > 0.9 and cg < 0.3
-                    if not fading and not red then
-                        table.insert(rings, { x = px, y = py })
-                    elseif DEBUG and not ringPropsLogged then
-                        ringPropsLogged = true
-                        log("skipping old ring: transparency", tr, "color", cr, cg)
-                    end
-                end
+    for _, o in ipairs(objs) do
+        if o.circle then
+            -- Matcha returns "failed to fetch text" for an empty label (= already hit)
+            if type(o.text) == "string" and labelToVK(o.text) then
+                table.insert(circles, { x = o.x, y = o.y, text = o.text })
+            elseif o.text == ":(" then
+                noteResult(o.x, o.y, "MISS")
             end
+        else
+            table.insert(rings, { x = o.x, y = o.y })
         end
     end
 
@@ -387,7 +432,7 @@ while stillCurrent() do
 
     if kf then
         local ok, err = pcall(step, kf)
-        if not ok then print("[MikuAC] error:", err) end
+        if not ok then log("ERROR in step:", err) end
         wait_()
     else
         tracked = {}
