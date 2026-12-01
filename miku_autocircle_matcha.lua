@@ -13,7 +13,8 @@
   and logs what it sees so problems show in the console.
 ]]
 
-local LEAD_TIME = 0.04  -- press this long before the ring finishes (game allows 0.06; Roblox adds ~1 frame)
+local LEAD_TIME = 0.01  -- press this long before the ring finishes. Pressing right at the end is
+                        -- safest: the hit window is open then, and Matcha's reads lag the game a bit
 local HOLD_TIME = 0.03  -- how long the key is held down
 local DEBUG     = true  -- print what the script sees to the console
 
@@ -150,7 +151,7 @@ end
 local resultLogged = {}
 local misses = 0
 function noteResult(px, py, what)
-    local k = string.format("%d|%d", math.floor(px / 20), math.floor(py / 20))
+    local k = tostring(math.floor(px / 80)) -- falling circles drift down, so bucket by x only
     local now_ = clock()
     if resultLogged[k] and now_ - resultLogged[k] < 1.5 then return end
     resultLogged[k] = now_
@@ -171,7 +172,10 @@ local function step(kf)
                 if lbl then
                     -- circle (has a TextLabel); skip finished ones. Matcha returns
                     -- "failed to fetch text" for an empty label (= already hit).
-                    if type(txt) == "string" and labelToVK(txt) then
+                    -- px/py near 0,0 = Matcha misread; ignore (it caused stray presses)
+                    if px < 5 and py < 5 then
+                        -- skip
+                    elseif type(txt) == "string" and labelToVK(txt) then
                         table.insert(circles, { x = px, y = py, text = txt })
                     elseif txt == ":(" then
                         noteResult(px, py, "MISS")
@@ -219,7 +223,9 @@ local function step(kf)
             local timeLeft = rate and ((gap - endGap) / rate) or nil
             local stopped = rate ~= nil and (t - info.changed) >= 0.05
 
-            if gap <= endGap + 0.5 or stopped or (timeLeft and timeLeft <= LEAD_TIME) then
+            -- only fire once we've actually watched this ring shrink (rate known);
+            -- a ring first seen already at/under the end gap is a misread
+            if rate and (gap <= endGap + 1 or stopped or (timeLeft and timeLeft <= LEAD_TIME)) then
                 info.done = true
                 local vk = labelToVK(c.text)
                 log("fire", c.text, "gap", gap, "endGap", endGap, "rate", rate, "timeLeft", timeLeft, "stopped", stopped)
