@@ -13,6 +13,15 @@
   and logs what it sees so problems show in the console.
 ]]
 
+local VERSION   = "v6"
+
+-- Only one copy may run: starting a new copy makes older v6+ copies stop.
+-- (Older copies would otherwise press keys too, causing early presses = misses.)
+local G = (type(getgenv) == "function" and getgenv()) or _G
+local RUN_ID = tostring(type(tick) == "function" and tick() or 0) .. "-" .. tostring(math.random(1, 1e9))
+G.MikuACRunId = RUN_ID
+local function stillCurrent() return G.MikuACRunId == RUN_ID end
+
 local LEAD_TIME = 0.01  -- press this long before the ring finishes. Pressing right at the end is
                         -- safest: the hit window is open then, and Matcha's reads lag the game a bit
 local HOLD_TIME = 0.03  -- how long the key is held down
@@ -22,7 +31,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log.txt"
+local LOG_FILE = "miku_ac_log_v6.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -270,14 +279,14 @@ local function updateIndicator(active)
         local vx = xy(get(cam, "ViewportSize"))
         if vx then w = vx end
         label.Position = Vector2.new(w / 2, 8)
-        label.Text = string.format("Miku AutoCircle | %s | hits: %d", active and "ACTIVE" or "running", hits)
+        label.Text = string.format("Miku AutoCircle %s | %s | presses: %d | misses: %d", VERSION, active and "ACTIVE" or "running", hits, misses)
     end)
 end
 
 -------------------------------------------------------------------------------
 -- Main loop
 -------------------------------------------------------------------------------
-log("started", "Drawing:", label ~= nil, "keypress:", type(keypress), "keyrelease:", type(keyrelease),
+log("started", VERSION, "run", RUN_ID, "Drawing:", label ~= nil, "keypress:", type(keypress), "keyrelease:", type(keyrelease),
     "tick:", type(tick), "writefile:", type(writefile), "player:", LocalPlayer and get(LocalPlayer, "Name"))
 flushLog()
 
@@ -295,7 +304,7 @@ end
 
 local lastSeen = false
 local lastFlush = clock()
-while true do
+while stillCurrent() do
     if clock() - lastFlush > 1 then lastFlush = clock(); flushLog() end
     local kf = findKeysFrame()
     if kf and not dumped then
@@ -323,3 +332,7 @@ while true do
         wait_(0.25)
     end
 end
+
+-- a newer copy took over: stop quietly (don't overwrite its log)
+print("[MikuAC] " .. VERSION .. " stopped: newer copy started")
+pcall(function() label:Remove() end)
