@@ -17,7 +17,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v10"
+local VERSION   = "v11"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -35,7 +35,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v10.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v11.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -240,13 +240,61 @@ local function readObjects(list, viaDescendants)
     return out
 end
 
+--[[
+  v11: the v10 trace showed GetChildren AND GetDescendants of KeysFrame go
+  stale together: removals show up, but new circles stay invisible for ~1s
+  (until the list empties). So Matcha caches KeysFrame's child list.
+
+  v11 reads the circles through several other routes and uses whichever
+  sees the most objects:
+    kf     - KeysFrame:GetChildren()              (the cached one)
+    dot    - Players.LocalPlayer.PlayerGui.HUD.KeysFrame via plain indexing
+    hud    - HUD:GetDescendants(), keeping KeysFrame's children (every 3rd frame)
+    ffc    - KeysFrame:FindFirstChild("Img") chain is probed for the trace only
+  The trace logs each route's count so the next log shows which one is fresh.
+]]
+local routeCounts = { kf = 0, dot = 0, hud = 0 }
+local hudTick = 0
+
+local function kfByDot()
+    local ok, k = pcall(function()
+        return game:GetService("Players").LocalPlayer.PlayerGui.HUD.KeysFrame
+    end)
+    return ok and k or nil
+end
+
 local function readKeysFrame(kf)
-    local a = readObjects(children(kf), false)
-    local b = {}
-    local ok, desc = pcall(function() return kf:GetDescendants() end)
-    if ok and type(desc) == "table" then b = readObjects(desc, true) end
-    if #b > #a then return b, #a, #b end
-    return a, #a, #b
+    local best = readObjects(children(kf), false)
+    routeCounts.kf = #best
+
+    local kd = kfByDot()
+    if kd then
+        local d = readObjects(children(kd), false)
+        routeCounts.dot = #d
+        if #d > #best then best = d end
+    end
+
+    -- HUD descendants are expensive, so only every 3rd frame
+    hudTick = hudTick + 1
+    if hudTick % 3 == 0 then
+        local t0 = clock()
+        local hud = get(kf, "Parent")
+        local ok, desc = pcall(function() return hud:GetDescendants() end)
+        if ok and type(desc) == "table" then
+            -- only objects whose parent is KeysFrame (cheap name check first)
+            local filtered = {}
+            for _, o in ipairs(desc) do
+                local p = get(o, "Parent")
+                if p and get(p, "Name") == "KeysFrame" then filtered[#filtered + 1] = o end
+            end
+            local h = readObjects(filtered, false)
+            routeCounts.hud = #h
+            if #h > #best then best = h end
+        end
+        routeCounts.hudMs = math.floor((clock() - t0) * 1000)
+    end
+
+    return best, routeCounts.kf, routeCounts.dot
 end
 
 -- Trace every ~40ms: what Matcha sees (and from which list), including
@@ -270,7 +318,16 @@ local function trace(objs, nChildren, nDesc)
             parts[#parts + 1] = string.format("R(%d,%d,%s)", math.floor(o.x), math.floor(o.y), tostring(o.name))
         end
     end
-    log(string.format("%.3f T ch=%d desc=%d %s", t, nChildren, nDesc, table.concat(parts, " ")))
+    -- probe FindFirstChild("Img") too: which object does it return?
+    local ffcInfo = "nil"
+    local kd = kfByDot()
+    local f = kd and child(kd, "Img")
+    if f then
+        local fx, fy = xy(get(f, "AbsolutePosition"))
+        ffcInfo = string.format("%s,%s", tostring(fx and math.floor(fx)), tostring(fy and math.floor(fy)))
+    end
+    log(string.format("%.3f T kf=%d dot=%d hud=%d(%sms) ffc=%s used=%d %s", t, routeCounts.kf, routeCounts.dot,
+        routeCounts.hud, tostring(routeCounts.hudMs), ffcInfo, #objs, table.concat(parts, " ")))
 end
 
 local function step(kf)
