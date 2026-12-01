@@ -526,17 +526,19 @@ local function step(kf)
 end
 
 -------------------------------------------------------------------------------
--- On-screen indicator (optional; skipped if Drawing / Vector2 unavailable)
+-- On-screen indicator. Off by default; set SHOW_BAR = true (or
+-- getgenv().MikuACShowBar = true before loading) to show it again.
 -------------------------------------------------------------------------------
+local SHOW_BAR = G.MikuACShowBar == true
 local label
-pcall(function()
+if SHOW_BAR then pcall(function()
     label = Drawing.new("Text")
     label.Size = 18
     label.Center = true
     label.Outline = true
     label.Visible = true
     label.Color = Color3.new(0.22, 0.77, 0.73)
-end)
+end) end
 
 local function updateIndicator(active)
     if not label then return end
