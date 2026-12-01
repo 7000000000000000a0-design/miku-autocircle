@@ -20,8 +20,28 @@ local DEBUG     = true  -- print what the script sees to the console
 -------------------------------------------------------------------------------
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
+-- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
+local LOG_FILE = "miku_ac_log.txt"
+local logLines = {}
+local logDirty = false
+
 local function log(...)
-    if DEBUG then print("[MikuAC]", ...) end
+    if not DEBUG then return end
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+    local line = table.concat(parts, " ")
+    print("[MikuAC] " .. line)
+    if #logLines < 400 then
+        table.insert(logLines, line)
+        logDirty = true
+    end
+end
+
+local function flushLog()
+    if logDirty and type(writefile) == "function" then
+        logDirty = false
+        pcall(writefile, LOG_FILE, table.concat(logLines, "\n"))
+    end
 end
 
 local clock = (type(tick) == "function" and tick) or (type(os) == "table" and os.clock) or function() return 0 end
@@ -74,10 +94,10 @@ end
 local hits = 0
 local function tap(vk)
     hits = hits + 1
-    log("press", string.format("0x%X", vk))
-    pcall(keypress, vk)
+    local ok1, e1 = pcall(keypress, vk)
     wait_(HOLD_TIME)
-    pcall(keyrelease, vk)
+    local ok2, e2 = pcall(keyrelease, vk)
+    log("press", string.format("0x%X", vk), "keypress:", ok1, e1, "keyrelease:", ok2, e2)
 end
 
 -------------------------------------------------------------------------------
@@ -212,11 +232,37 @@ end
 -------------------------------------------------------------------------------
 -- Main loop
 -------------------------------------------------------------------------------
-print("[MikuAC] started", "Drawing:", label ~= nil, "keypress:", type(keypress))
+log("started", "Drawing:", label ~= nil, "keypress:", type(keypress), "keyrelease:", type(keyrelease),
+    "tick:", type(tick), "writefile:", type(writefile), "player:", LocalPlayer and get(LocalPlayer, "Name"))
+flushLog()
+
+-- one-time dump of what KeysFrame looks like the first time an Img shows up
+local dumped = false
+local function dumpFrame(kf)
+    for _, c in ipairs(children(kf)) do
+        local sx, sy = xy(get(c, "AbsoluteSize"))
+        local px, py = xy(get(c, "AbsolutePosition"))
+        local lbl = child(c, "TextLabel")
+        log("  child", get(c, "Name"), get(c, "ClassName"), "abs size", sx, sy, "abs pos", px, py,
+            "label", lbl and get(lbl, "Text"))
+    end
+end
 
 local lastSeen = false
+local lastFlush = clock()
 while true do
+    if clock() - lastFlush > 1 then lastFlush = clock(); flushLog() end
     local kf = findKeysFrame()
+    if kf and not dumped then
+        for _, c in ipairs(children(kf)) do
+            if get(c, "Name") == "Img" then
+                dumped = true
+                log("first Img seen, KeysFrame contents:")
+                dumpFrame(kf)
+                break
+            end
+        end
+    end
     if (kf ~= nil) ~= lastSeen then
         lastSeen = kf ~= nil
         log("KeysFrame", lastSeen and "found" or "not found")
