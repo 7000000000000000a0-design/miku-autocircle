@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v16"
+local VERSION   = "v17"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -36,7 +36,7 @@ local DEBUG     = true  -- print what the script sees to the console
 -- Safe helpers (anything Matcha doesn't support just returns nil)
 -------------------------------------------------------------------------------
 -- Log goes to the console AND to <matcha workspace>/miku_ac_log.txt
-local LOG_FILE = "miku_ac_log_v16.txt" -- new name so old still-running copies can't overwrite it
+local LOG_FILE = "miku_ac_log_v17.txt" -- new name so old still-running copies can't overwrite it
 local logLines = {}
 local logDirty = false
 
@@ -610,4 +610,8 @@ end
 
 -- a newer copy took over: stop quietly (don't overwrite its log)
 print("[MikuAC] " .. VERSION .. " stopped: newer copy started")
-pcall(function() label:Remove() end)
+if label then
+    pcall(function() label.Visible = false end)
+    pcall(function() label:Remove() end)
+    pcall(function() label:Destroy() end)
+end
