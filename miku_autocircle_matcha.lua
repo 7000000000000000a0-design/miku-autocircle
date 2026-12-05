@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v17"
+local VERSION   = "v18"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -121,11 +121,15 @@ end
 
 local hits = 0
 local function tap(vk)
+    -- Never pauses the caller: the release happens in its own thread, so a
+    -- loop round can also run from another script's hook (v18).
     hits = hits + 1
     local ok1, e1 = pcall(keypress, vk)
-    wait_(HOLD_TIME)
-    local ok2, e2 = pcall(keyrelease, vk)
-    log("press", string.format("0x%X", vk), "keypress:", ok1, e1, "keyrelease:", ok2, e2)
+    spawn_(function()
+        wait_(HOLD_TIME)
+        local ok2, e2 = pcall(keyrelease, vk)
+        log("press", string.format("0x%X", vk), "keypress:", ok1, e1, "keyrelease:", ok2, e2)
+    end)
 end
 
 -------------------------------------------------------------------------------
@@ -565,7 +569,11 @@ log("started", VERSION, "run", RUN_ID, "Drawing:", label ~= nil, "keypress:", ty
 flushLog()
 
 local lastFlush = clock()
-while stillCurrent() do
+-- One round of the loop (never pauses). Runs from the loop below and, via
+-- G.MikuACTick, from the hahahahahaha menu's quick check that its Mode ESP
+-- calls between draws - Matcha runs everything on one thread, so the ESP's
+-- work could otherwise delay this past the press window.
+local function cycle()
     if clock() - lastFlush > 1 then lastFlush = clock(); flushLog() end
     loopId = loopId + 1
     local hud = findHud()
@@ -601,7 +609,27 @@ while stillCurrent() do
     end
 
     updateIndicator(anyActive)
-    if anyActive then
+    return anyActive
+end
+
+local busy, lastCycle, active = false, 0, false
+local function runCycle()
+    if busy then return end
+    busy = true
+    lastCycle = clock()
+    local ok, result = pcall(cycle)
+    if ok then active = result else log("ERROR in cycle", result) end
+    busy = false
+end
+-- for the menu's hook: only runs when this loop hasn't had a turn for a
+-- frame (it never runs more often than normal, it just doesn't fall behind)
+G.MikuACTick = function()
+    if not stillCurrent() then return end
+    if clock() - lastCycle >= (active and 0.012 or 0.05) then runCycle() end
+end
+while stillCurrent() do
+    runCycle()
+    if active then
         wait_()
     else
         wait_(0.05) -- idle: check often so the first circle of a move isn't missed
