@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v19"
+local VERSION   = "v20"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -207,17 +207,22 @@ local ringPropsLogged = false
 -- stops 8px outside. Pressing at Miku's end point was ~0.15s early.
 local TENGEN_END_RATIO = -13 / 81
 local function playingTengen(objs)
+    -- 1) Tengen's frame also holds its instructions ("Press the correct
+    --    key...", the XBOX key list) as plain labels; Miku's has only the
+    --    note images. v19 checked their ClassName, which Matcha didn't give,
+    --    so the Dec 12 log never switched to Tengen: check Name too.
+    local labels = 0
+    for _, o in ipairs(objs) do
+        if o.class == "TextLabel" or o.name == "TextLabel" then labels = labels + 1 end
+    end
+    if labels > 0 then return true, "labels=" .. labels end
+    -- 2) the character (GetAttribute returns nil on some accounts in Matcha)
     local ok, name = pcall(function()
         local ch = LocalPlayer.Character
         return ch and (ch:GetAttribute("LastLoadedChar") or ch:GetAttribute("SpawnChar"))
     end)
-    if ok and type(name) == "string" then return name:lower():find("tengen", 1, true) ~= nil end
-    -- no attribute: Tengen's frame also shows its instructions as plain
-    -- TextLabels ("Press the correct key...", the XBOX key list)
-    for _, o in ipairs(objs) do
-        if o.class == "TextLabel" then return true end
-    end
-    return false
+    if ok and type(name) == "string" and name:lower():find("tengen", 1, true) then return true, "char=" .. name end
+    return false, "char=" .. tostring(ok and name)
 end
 
 -- press when the ring is this far from its end position, as a fraction of the
@@ -447,10 +452,11 @@ local function step(kf)
     local circles, rings = {}, {}
     local endGap = endGapFor(kf)
     local startGap = endGap / END_RATIO
-    local tengen = playingTengen(objs)
-    if tengen then
-        endGap = startGap * TENGEN_END_RATIO
-        if not S.tengenLogged then S.tengenLogged = true; log("Tengen ring end gap", endGap) end
+    local tengen, why = playingTengen(objs)
+    if tengen then endGap = startGap * TENGEN_END_RATIO end
+    if S.modeLogged ~= tengen then
+        S.modeLogged = tengen
+        log("minigame", tengen and "Tengen" or "Miku", "end gap", endGap, why)
     end
 
     for _, o in ipairs(objs) do
@@ -461,7 +467,7 @@ local function step(kf)
             elseif o.text == ":(" then
                 noteResult(o.x, o.y, "MISS")
             end
-        elseif o.class ~= "TextLabel" then
+        elseif o.class ~= "TextLabel" and o.name ~= "TextLabel" then
             table.insert(rings, { x = o.x, y = o.y })
         end
     end
