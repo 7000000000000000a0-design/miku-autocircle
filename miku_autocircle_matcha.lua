@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v22"
+local VERSION   = "v23"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -493,6 +493,10 @@ local function step(kf)
     -- v21 aimed at the edge (0) with speed prediction: the ring speeds up as
     -- it closes, so it pressed ~30px early and 0 of 6 circles popped. v22 is
     -- back to v20's point (7 of 12 popped) and logs every press's result.
+    -- v23: the v22 results: every press after the ring had STOPPED (gap -13)
+    -- popped (9 of 9); presses while it was still closing (-6 to -8) popped
+    -- 2 of 5. So Tengen's window opens when the ring stops: wait for that.
+    if tengen then fireGap = endGap + 2.5 end
 
     local spots = {}  -- [spotKey] = { text, zone = count }
     local function spotOf(c)
