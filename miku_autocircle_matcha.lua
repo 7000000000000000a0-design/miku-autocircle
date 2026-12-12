@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v23"
+local VERSION   = "v24"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -455,6 +455,9 @@ local function step(kf)
     local endGap = endGapFor(kf)
     local startGap = endGap / END_RATIO
     local tengen, why = playingTengen(objs)
+    -- v24: the menu has separate Auto Miku / Auto Tengen toggles. A flag
+    -- left nil (loaded on its own) means on.
+    if (tengen and G.AutoTengenOn == false) or (not tengen and G.AutoMikuOn == false) then return end
     if tengen then endGap = startGap * TENGEN_END_RATIO end
     if S.modeLogged ~= tengen then
         S.modeLogged = tengen
