@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v21"
+local VERSION   = "v22"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -207,6 +207,7 @@ local ringPropsLogged = false
 -- stops 8px outside. Pressing at Miku's end point was ~0.15s early.
 local TENGEN_END_RATIO = -13 / 81
 local TENGEN_HIT_GAP = 0 -- press when the ring reaches the circle's edge
+local TENGEN_PREDICT = false -- v21's speed prediction (pressed too early)
 local function playingTengen(objs)
     -- 1) Tengen's frame also holds its instructions ("Press the correct
     --    key...", the XBOX key list) as plain labels; Miku's has only the
@@ -489,7 +490,9 @@ local function step(kf)
     -- Tengen (v21): the v20 log showed hits when the key went in as the ring
     -- reached the circle's edge (gap ~0); presses at the ring's end (-13) or
     -- earlier mostly didn't pop the circle. Aim at the edge.
-    if tengen then fireGap = TENGEN_HIT_GAP + 3 end
+    -- v21 aimed at the edge (0) with speed prediction: the ring speeds up as
+    -- it closes, so it pressed ~30px early and 0 of 6 circles popped. v22 is
+    -- back to v20's point (7 of 12 popped) and logs every press's result.
 
     local spots = {}  -- [spotKey] = { text, zone = count }
     local function spotOf(c)
@@ -530,7 +533,7 @@ local function step(kf)
     end
 
     local t = clock()
-    if tengen then
+    if tengen and TENGEN_PREDICT then
         -- Reads come ~50-90ms apart and the ring moves ~330px/s, so it jumps
         -- ~15-30px between reads and often skipped the whole press zone (the
         -- v20 log pressed anywhere from +11 to -13). Predict instead: from
@@ -592,6 +595,33 @@ local function step(kf)
             log(string.format("%.3f", t), "fire", S.name, s.text, "spot", k, "inZone", s.zone, "alreadyPressed", st.pressed)
             if vk then tap(vk) end
             st.pressed = st.pressed + 1
+            if tengen then
+                S.results = S.results or {}
+                S.results[#S.results + 1] = { x = s.x, y = s.y, key = s.text, gap = s.gap, t = t }
+            end
+        end
+    end
+
+    -- Tengen: judge each press from what its circle does next. A hit makes
+    -- the circle pop (it grows, so its corner moves up-left); otherwise it
+    -- stays put, and if the letter is still on it the press didn't count.
+    if S.results then
+        for i = #S.results, 1, -1 do
+            local r = S.results[i]
+            local verdict
+            for _, o in ipairs(objs) do
+                if o.circle and math.abs(o.x - r.x) < 30 and math.abs(o.y - r.y) < 30 then
+                    if r.x - o.x >= 4 and r.y - o.y >= 4 then verdict = "POP"
+                    elseif t - r.t > 0.25 then
+                        verdict = (type(o.text) == "string" and labelToVK(o.text)) and "NOT-REGISTERED" or "NO-POP"
+                    end
+                end
+            end
+            if not verdict and t - r.t > 0.6 then verdict = "GONE" end
+            if verdict then
+                log("result", verdict, r.key, "pressed at gap", r.gap and string.format("%.1f", r.gap) or "?")
+                table.remove(S.results, i)
+            end
         end
     end
 
