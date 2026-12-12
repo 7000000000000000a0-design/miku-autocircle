@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v20"
+local VERSION   = "v21"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -206,6 +206,7 @@ local ringPropsLogged = false
 -- started 81px out and stopped 13px INSIDE the circle (-13), where Miku's
 -- stops 8px outside. Pressing at Miku's end point was ~0.15s early.
 local TENGEN_END_RATIO = -13 / 81
+local TENGEN_HIT_GAP = 0 -- press when the ring reaches the circle's edge
 local function playingTengen(objs)
     -- 1) Tengen's frame also holds its instructions ("Press the correct
     --    key...", the XBOX key list) as plain labels; Miku's has only the
@@ -485,6 +486,10 @@ local function step(kf)
       in the zone than presses, press once.
     ]]
     local fireGap = endGap + FIRE_EXTRA_RATIO * startGap -- ~3px before the end
+    -- Tengen (v21): the v20 log showed hits when the key went in as the ring
+    -- reached the circle's edge (gap ~0); presses at the ring's end (-13) or
+    -- earlier mostly didn't pop the circle. Aim at the edge.
+    if tengen then fireGap = TENGEN_HIT_GAP + 3 end
 
     local spots = {}  -- [spotKey] = { text, zone = count }
     local function spotOf(c)
@@ -517,6 +522,7 @@ local function step(kf)
                 end
                 S.maxGap = bestG
             end
+            spots[bestK].gap = math.min(spots[bestK].gap or 1e9, bestG)
             if bestG >= endGap - 2 and bestG <= fireGap then
                 spots[bestK].zone = spots[bestK].zone + 1
             end
@@ -524,6 +530,43 @@ local function step(kf)
     end
 
     local t = clock()
+    if tengen then
+        -- Reads come ~50-90ms apart and the ring moves ~330px/s, so it jumps
+        -- ~15-30px between reads and often skipped the whole press zone (the
+        -- v20 log pressed anywhere from +11 to -13). Predict instead: from
+        -- the ring's speed, if it will reach the edge before the next read,
+        -- wait for that moment and press then.
+        local frameDt = S.lastStepT and math.min(math.max(t - S.lastStepT, 0.02), 0.12) or 0.06
+        S.ringPrev = S.ringPrev or {}
+        for k, sp in pairs(spots) do
+            local g = sp.gap
+            local prev = S.ringPrev[k]
+            if g and g < 1e8 then
+                local speed = startGap * 3.6
+                if prev and t > prev.t and prev.g > g then
+                    local v = (prev.g - g) / (t - prev.t)
+                    if v > 80 and v < 2000 then speed = v end
+                end
+                S.ringPrev[k] = { g = g, t = t }
+                S.predFired = S.predFired or {}
+                local recent = S.predFired[k] and t - S.predFired[k] < 0.4
+                if sp.zone == 0 and g > fireGap and not recent then
+                    local eta = (g - TENGEN_HIT_GAP) / speed - LEAD_TIME
+                    if eta < frameDt * 1.1 then
+                        local untilT = t + math.max(eta, 0)
+                        while clock() < untilT do end
+                        sp.zone = 1
+                        S.predFired[k] = t
+                        log(string.format("%.3f", clock()), "predict", k, "gap", g, "speed", math.floor(speed), "waited", math.max(eta, 0))
+                    end
+                end
+            end
+        end
+        for k, v in pairs(S.ringPrev) do
+            if t - v.t > 0.3 then S.ringPrev[k] = nil end
+        end
+    end
+    S.lastStepT = t
     for k, s in pairs(spots) do
         local st = S.pressed[k]
         if not st then
