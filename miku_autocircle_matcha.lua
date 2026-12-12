@@ -18,7 +18,7 @@
     * Logs to <matcha workspace>/miku_ac_log_<version>.txt
 ]]
 
-local VERSION   = "v17"
+local VERSION   = "v19"
 
 -- Only one copy may run: starting a new copy makes older v6+ copies stop.
 -- (Older copies would otherwise press keys too, causing early presses = misses.)
@@ -201,6 +201,25 @@ end
 
 local ringPropsLogged = false
 
+-- Tengen Uzui's "String Performance: Rhythm" uses the same KeysFrame, but
+-- its ring keeps shrinking past the circle: in the log (Dec 12) a ring
+-- started 81px out and stopped 13px INSIDE the circle (-13), where Miku's
+-- stops 8px outside. Pressing at Miku's end point was ~0.15s early.
+local TENGEN_END_RATIO = -13 / 81
+local function playingTengen(objs)
+    local ok, name = pcall(function()
+        local ch = LocalPlayer.Character
+        return ch and (ch:GetAttribute("LastLoadedChar") or ch:GetAttribute("SpawnChar"))
+    end)
+    if ok and type(name) == "string" then return name:lower():find("tengen", 1, true) ~= nil end
+    -- no attribute: Tengen's frame also shows its instructions as plain
+    -- TextLabels ("Press the correct key...", the XBOX key list)
+    for _, o in ipairs(objs) do
+        if o.class == "TextLabel" then return true end
+    end
+    return false
+end
+
 -- press when the ring is this far from its end position, as a fraction of the
 -- template gap. Rings move ~300px/s on a 1080p screen (~3.6 template gaps/s),
 -- so 9px of ~83px = ~0.03s before the end. The game accepts up to 0.06s
@@ -284,7 +303,8 @@ local function readObjects(list, viaDescendants)
                 local px, py = xy(get(obj, "AbsolutePosition"))
                 if px and not (px < 5 and py < 5) then -- 0,0 = Matcha misread
                     local isCircle, txt = labelOf(obj)
-                    out[#out + 1] = { x = px, y = py, circle = isCircle, text = txt, name = name }
+                    out[#out + 1] = { x = px, y = py, circle = isCircle, text = txt, name = name,
+                        class = get(obj, "ClassName") }
                 end
             end
         end
@@ -426,6 +446,12 @@ local function step(kf)
     trace(objs, nChildren, nDesc)
     local circles, rings = {}, {}
     local endGap = endGapFor(kf)
+    local startGap = endGap / END_RATIO
+    local tengen = playingTengen(objs)
+    if tengen then
+        endGap = startGap * TENGEN_END_RATIO
+        if not S.tengenLogged then S.tengenLogged = true; log("Tengen ring end gap", endGap) end
+    end
 
     for _, o in ipairs(objs) do
         if o.circle then
@@ -435,7 +461,7 @@ local function step(kf)
             elseif o.text == ":(" then
                 noteResult(o.x, o.y, "MISS")
             end
-        else
+        elseif o.class ~= "TextLabel" then
             table.insert(rings, { x = o.x, y = o.y })
         end
     end
@@ -452,7 +478,7 @@ local function step(kf)
       away or disappears) the count drops with it. If there are more rings
       in the zone than presses, press once.
     ]]
-    local fireGap = endGap + FIRE_EXTRA_RATIO * (endGap / END_RATIO) -- ~3px before the end
+    local fireGap = endGap + FIRE_EXTRA_RATIO * startGap -- ~3px before the end
 
     local spots = {}  -- [spotKey] = { text, zone = count }
     local function spotOf(c)
@@ -468,7 +494,8 @@ local function step(kf)
         local bestK, bestG
         for k, s in pairs(spots) do
             local dx, dy = s.x - r.x, s.y - r.y
-            if dx > -3 and dy > -3 and math.abs(dx - dy) < 6 then
+            local lowest = math.min(-3, endGap - 4)
+            if dx > lowest and dy > lowest and math.abs(dx - dy) < 6 then
                 local g = math.max(dx, dy)
                 if not bestG or g < bestG then bestK, bestG = k, g end
             end
